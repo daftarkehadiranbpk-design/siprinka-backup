@@ -244,6 +244,15 @@
         </div>
       </div>
 
+      <!-- Tampilan untuk pegawai (bukan admin): data tidak ditampilkan -->
+      <div id="lockedState" class="px-5 py-10 text-center text-dinas-700 text-sm">
+        <svg class="h-8 w-8 mx-auto mb-2 text-gold-600" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24"><path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z"/></svg>
+        Riwayat absensi hanya dapat dilihat oleh admin/moderator.<br>
+        Silakan klik <strong>Login Admin</strong> untuk membukanya.
+      </div>
+
+      <!-- Seluruh data absensi: HANYA tampil setelah login admin -->
+      <div id="dataAdminArea" class="hidden">
       <div class="px-5 py-3 border-b border-dinas-100 bg-dinas-50 text-xs sm:text-sm text-dinas-700 flex flex-wrap gap-x-6 gap-y-1">
         <span>Total catatan: <strong id="statTotal">0</strong></span>
         <span>Absen hari ini: <strong id="statHariIni">0</strong></span>
@@ -270,6 +279,7 @@
       <div id="emptyState" class="px-5 py-10 text-center text-dinas-500 text-sm hidden">
         Belum ada data absensi. Silakan isi formulir di atas untuk mulai mencatat kehadiran.
       </div>
+      </div><!-- /dataAdminArea -->
     </section>
 
     <footer class="text-center text-xs text-dinas-500 pt-4 pb-8">
@@ -288,7 +298,7 @@
         <button id="btnCloseModal" class="text-white/70 hover:text-white text-xl leading-none">&times;</button>
       </div>
       <form id="formLoginAdmin" class="p-5 space-y-4">
-        <p class="text-sm text-dinas-700">Fitur <strong>Download Rekap</strong> dan <strong>Hapus Semua Data</strong> hanya dapat diakses oleh admin/moderator. Masukkan kata sandi admin untuk melanjutkan.</p>
+        <p class="text-sm text-dinas-700">Riwayat absensi, <strong>Download Rekap</strong>, dan <strong>Hapus Semua Data</strong> hanya dapat diakses oleh admin/moderator. Masukkan kata sandi admin untuk melanjutkan.</p>
         <div>
           <label for="passAdmin" class="block text-sm font-medium text-dinas-800 mb-1">Kata Sandi Admin</label>
           <input type="password" id="passAdmin" name="passAdmin" required autocomplete="current-password"
@@ -307,33 +317,42 @@
   const STORAGE_KEY = 'absensi_cadangan_dinas_v1';
 
   // ---------- Admin / Moderator Gate ----------
-  // Kata sandi default: admin123  (SEGERA GANTI: ganti nilai ADMIN_PASSWORD_HASH
-  // dengan hash SHA-256 dari kata sandi baru Anda. Contoh membuatnya di console
-  // browser: crypto.subtle.digest('SHA-256', new TextEncoder().encode('kata_sandi_baru'))
-  // lalu ubah ke hex string.)
-  const ADMIN_PASSWORD_HASH = '240be518fabd2724ddb6f04eeb1da5967448d7e831c08c8fa822809f74c720a9';
-  const ADMIN_SESSION_KEY = 'absensi_admin_session_v1';
+  // Kata sandi admin TIDAK lagi disimpan di halaman ini. Pengecekan dilakukan
+  // di server (Apps Script). Setelah login berhasil, server memberi "token"
+  // sementara (berlaku maks. 6 jam) yang dibutuhkan untuk membaca / menghapus data.
+  const ADMIN_TOKEN_KEY = 'absensi_admin_token_v2';
 
-  async function sha256Hex(text) {
-    const buf = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(text));
-    return Array.from(new Uint8Array(buf)).map(b => b.toString(16).padStart(2, '0')).join('');
+  function getToken() {
+    try { return sessionStorage.getItem(ADMIN_TOKEN_KEY) || ''; } catch (e) { return ''; }
   }
 
   function isAdmin() {
-    return sessionStorage.getItem(ADMIN_SESSION_KEY) === '1';
+    return !!getToken();
   }
 
-  function setAdminMode(aktif) {
-    if (aktif) {
-      sessionStorage.setItem(ADMIN_SESSION_KEY, '1');
-    } else {
-      sessionStorage.removeItem(ADMIN_SESSION_KEY);
+  function setAdminMode(aktif, token) {
+    try {
+      if (aktif) {
+        sessionStorage.setItem(ADMIN_TOKEN_KEY, token);
+      } else {
+        sessionStorage.removeItem(ADMIN_TOKEN_KEY);
+      }
+    } catch (e) { /* abaikan */ }
+    if (!aktif) {
+      // Bersihkan semua data dari layar & HP ini begitu keluar dari mode admin
+      cachedData = [];
+      try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* abaikan */ }
+      if (typeof renderTabel === 'function') renderTabel();
     }
     updateAdminUI();
   }
 
   function updateAdminUI() {
     const admin = isAdmin();
+    const dataArea = document.getElementById('dataAdminArea');
+    const locked = document.getElementById('lockedState');
+    if (dataArea) dataArea.classList.toggle('hidden', !admin);
+    if (locked) locked.classList.toggle('hidden', admin);
     const adminActions = document.getElementById('adminActions');
     const adminBadge = document.getElementById('adminBadge');
     const btnLoginAdmin = document.getElementById('btnLoginAdmin');
@@ -365,7 +384,9 @@
     if (e.target === this) closeModalAdmin();
   });
   document.getElementById('btnLogoutAdmin').addEventListener('click', function () {
+    const token = getToken();
     setAdminMode(false);
+    if (token) kirimKeSpreadsheet({ action: 'logout', token: token }, true); // cabut token di server
     showMsgGlobal('Anda telah keluar dari Mode Admin.');
   });
 
@@ -373,15 +394,35 @@
     e.preventDefault();
     const pass = document.getElementById('passAdmin').value;
     const msg = document.getElementById('loginAdminMsg');
-    const hash = await sha256Hex(pass);
-    if (hash === ADMIN_PASSWORD_HASH) {
-      setAdminMode(true);
-      closeModalAdmin();
-      showMsgGlobal('Login admin berhasil. Fitur Download & Hapus kini aktif.');
-    } else {
-      msg.textContent = 'Kata sandi admin salah. Silakan coba lagi.';
+    const tombol = this.querySelector('button[type="submit"]');
+
+    function tampilPesan(teks) {
+      msg.textContent = teks;
       msg.className = 'text-sm text-red-600';
       msg.classList.remove('hidden');
+    }
+
+    tombol.disabled = true;
+    msg.textContent = 'Memeriksa kata sandi...';
+    msg.className = 'text-sm text-dinas-700';
+    msg.classList.remove('hidden');
+
+    const hasil = await kirimKeSpreadsheet({ action: 'login', password: pass }, true);
+    tombol.disabled = false;
+
+    if (!hasil) {
+      tampilPesan('Tidak dapat terhubung ke server. Periksa koneksi internet lalu coba lagi.');
+    } else if (hasil.status === 'ok' && hasil.token) {
+      setAdminMode(true, hasil.token);
+      closeModalAdmin();
+      showMsgGlobal('Login admin berhasil.');
+      muatDataDariServer(false);
+    } else if (hasil.status === 'terkunci') {
+      tampilPesan('Terlalu banyak percobaan salah. Tunggu beberapa menit lalu coba lagi.');
+    } else if (hasil.status === 'belum_diatur') {
+      tampilPesan('Kata sandi admin belum diatur di server (Apps Script > Properti skrip > ADMIN_PASSWORD).');
+    } else {
+      tampilPesan('Kata sandi admin salah. Silakan coba lagi.');
     }
   });
 
@@ -407,7 +448,8 @@
 
   // Mengembalikan objek respons server (mis. {status:'ok'} atau
   // {status:'duplikat', id, jamDatang}), atau null kalau gagal terkirim.
-  function kirimKeSpreadsheet(payload) {
+  // senyap = true -> jangan menampilkan teks "Tersinkron / Gagal sinkron" (untuk login, list, dll.)
+  function kirimKeSpreadsheet(payload, senyap) {
     if (!SCRIPT_URL || SCRIPT_URL.includes('TEMPEL_URL')) return Promise.resolve(null);
     // Batas waktu 25 detik supaya tombol tidak "menggantung" selamanya di jaringan lambat
     const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
@@ -421,13 +463,13 @@
       .then(res => res.json())
       .then(hasil => {
         if (timer) clearTimeout(timer);
-        tandaiSinkron(true);
+        if (!senyap) tandaiSinkron(true);
         return hasil;
       })
       .catch(err => {
         if (timer) clearTimeout(timer);
         console.error('Gagal sinkron ke spreadsheet:', err);
-        tandaiSinkron(false);
+        if (!senyap) tandaiSinkron(false);
         return null;
       });
   }
@@ -523,7 +565,8 @@
           });
         }
       } else if (p.action === 'pulang') {
-        const r = hasil.find(x => x.id === p.id);
+        const r = hasil.find(x => (p.id && x.id === p.id) ||
+          (x.nip === String(p.nip) && x.tanggal === p.tanggal && !x.jamPulang));
         if (r && !r.jamPulang) r.jamPulang = p.jamPulang;
       }
     });
@@ -552,6 +595,8 @@
 
   function simpanCacheLokal(data) {
     cachedData = data;
+    // Data absensi hanya boleh disimpan di HP ini kalau pemakainya admin.
+    if (!isAdmin()) return;
     try {
       localStorage.setItem(STORAGE_KEY, JSON.stringify(data));
     } catch (e) {
@@ -577,10 +622,28 @@
     try {
       // Kirim dulu absen yang tertunda (kalau ada), baru tarik data terbaru.
       await kirimUlangPending();
-      // Parameter acak mencegah Safari iPhone memakai hasil lama dari cache.
-      const res = await fetch(SCRIPT_URL + '?_=' + Date.now(), { method: 'GET', cache: 'no-store' });
-      if (!res.ok) throw new Error('Respons server tidak OK');
-      const rows = await res.json();
+
+      // Pegawai biasa (bukan admin) TIDAK boleh membaca data absensi: cukup
+      // kirim ulang antrean di atas, lalu selesai.
+      if (!isAdmin()) {
+        cachedData = [];
+        renderTabel();
+        return;
+      }
+
+      // Admin: minta daftar absensi ke server dengan token login (lewat POST
+      // supaya token tidak muncul di URL).
+      const balasan = await kirimKeSpreadsheet({ action: 'list', token: getToken() }, true);
+      if (!balasan) throw new Error('Tidak ada respons dari server');
+      if (balasan.status === 'tidak_berwenang') {
+        setAdminMode(false);
+        showMsgGlobal('Sesi admin berakhir. Silakan login admin lagi.');
+        return;
+      }
+      if (balasan.status !== 'ok' || !Array.isArray(balasan.rows)) {
+        throw new Error('Respons server tidak dikenal');
+      }
+      const rows = balasan.rows;
       const mapped = rows.map(r => {
         let tampil = r.tanggalTampil;
         if (!tampil && r.tanggal) {
@@ -607,7 +670,7 @@
     } catch (err) {
       console.error('Gagal memuat data dari spreadsheet:', err);
       try {
-        const raw = localStorage.getItem(STORAGE_KEY);
+        const raw = isAdmin() ? localStorage.getItem(STORAGE_KEY) : null;
         cachedData = raw ? JSON.parse(raw) : [];
       } catch (e2) {
         cachedData = [];
@@ -777,47 +840,20 @@
     btn.disabled = false;
 
     const now = new Date();
-    const tglPendek = formatTanggalPendek(now);
-    const data = getData();
-
-    // Cari record hari ini milik NIP tsb yang belum absen pulang
-    let idx = -1;
-    for (let i = data.length - 1; i >= 0; i--) {
-      if (data[i].nip === dataForm.nip && data[i].tanggal === tglPendek && !data[i].jamPulang) {
-        idx = i;
-        break;
-      }
-    }
-
-    if (idx === -1) {
-      showMsg('Tidak ditemukan data Absen Datang untuk hari ini atas NIP tersebut. Silakan Absen Datang terlebih dahulu.', 'error');
-      return;
-    }
-
-    const updated = data.map((d, i) => i === idx ? {
-      ...d,
-      jamPulang: formatJam(now),
-      nama: dataForm.nama,
-      jabatan: dataForm.jabatan,
-      lokasi: dataForm.lokasi
-    } : d);
-
     const payload = {
       action: 'pulang',
-      id: updated[idx].id,
-      nip: updated[idx].nip,
-      tanggal: updated[idx].tanggal,
-      jamPulang: updated[idx].jamPulang
+      nip: dataForm.nip,
+      tanggal: formatTanggalPendek(now),
+      jamPulang: formatJam(now)
     };
 
-    // Tunggu konfirmasi server dulu (lihat catatan di Absen Datang).
+    // Pegawai biasa tidak punya akses membaca data, jadi pencarian absen datang
+    // pagi tadi dilakukan oleh SERVER (berdasar NIP + tanggal). Tunggu konfirmasi
+    // server dulu sebelum menampilkan "berhasil" (lihat catatan di Absen Datang).
     btn.disabled = true;
     showMsg('Mengirim Absen Pulang ke server... mohon JANGAN tutup halaman ini.', 'info');
     const hasil = await kirimKeSpreadsheet(payload);
     btn.disabled = false;
-
-    simpanCacheLokal(updated);
-    renderTabel();
 
     if (!hasil || hasil.status === 'error') {
       tambahPending(payload);
@@ -825,8 +861,18 @@
       return;
     }
 
-    showMsg(`Absen Pulang berhasil dicatat untuk ${dataForm.nama} pukul ${updated[idx].jamPulang}.`, 'success');
-    muatDataDariServer(true);
+    if (hasil.status === 'tidak_ditemukan') {
+      showMsg('Tidak ditemukan data Absen Datang untuk hari ini atas NIP tersebut. Silakan Absen Datang terlebih dahulu.', 'error');
+      return;
+    }
+
+    if (hasil.status === 'sudah_pulang') {
+      showMsg(`Anda sudah tercatat Absen Pulang hari ini pukul ${hasil.jamPulang}.`, 'error');
+      return;
+    }
+
+    showMsg(`Absen Pulang berhasil dicatat untuk ${dataForm.nama} pukul ${payload.jamPulang}.`, 'success');
+    if (isAdmin()) muatDataDariServer(true);
   });
 
   // ---------- Render Tabel ----------
@@ -1041,15 +1087,20 @@
     if (konfirmasi) {
       const btn = this;
       btn.disabled = true;
-      const berhasil = await kirimKeSpreadsheet({ action: 'hapusSemua' });
+      const balasan = await kirimKeSpreadsheet({ action: 'hapusSemua', token: getToken() });
       btn.disabled = false;
+      if (balasan && balasan.status === 'tidak_berwenang') {
+        setAdminMode(false);
+        showMsg('Sesi admin berakhir. Silakan login admin lagi, lalu ulangi penghapusan.', 'error');
+        return;
+      }
+      const berhasil = !!(balasan && balasan.status === 'ok');
       localStorage.removeItem(STORAGE_KEY);
       if (berhasil) {
         await muatDataDariServer(true);
         showMsg('Seluruh data absensi (di spreadsheet pusat) berhasil dihapus.', 'success');
       } else {
-        cachedData = [];
-        renderTabel();
+        await muatDataDariServer(true);
         showMsg('Gagal menghapus data di spreadsheet pusat. Periksa koneksi internet lalu coba lagi.', 'error');
       }
     }
@@ -1075,11 +1126,19 @@
   // Muat cache lokal dulu (biar tabel tidak kosong sesaat), lalu tarik data
   // terbaru dari spreadsheet pusat supaya data absen semua pegawai tampil.
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
-    cachedData = raw ? JSON.parse(raw) : [];
+    if (isAdmin()) {
+      const raw = localStorage.getItem(STORAGE_KEY);
+      cachedData = raw ? JSON.parse(raw) : [];
+    } else {
+      // Pegawai biasa: hapus salinan data lama (versi sebelumnya menyimpan seluruh
+      // riwayat di setiap HP) supaya tidak tertinggal di perangkat pegawai.
+      localStorage.removeItem(STORAGE_KEY);
+      cachedData = [];
+    }
   } catch (e) {
     cachedData = [];
   }
+  updateAdminUI();
   tampilkanBannerPending();
   renderTabel();
   muatDataDariServer(true);

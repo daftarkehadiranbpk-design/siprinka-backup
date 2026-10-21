@@ -206,6 +206,10 @@
         </div>
         <p id="formMsg" class="sm:col-span-2 text-sm hidden"></p>
         <p id="statusSync" class="sm:col-span-2 text-xs"></p>
+        <div id="pendingBanner" class="sm:col-span-2 hidden text-sm rounded-md px-3 py-2 bg-amber-50 text-amber-800 border border-amber-300">
+          <span id="pendingText"></span>
+          <button type="button" id="btnKirimUlang" class="ml-2 underline font-semibold">Kirim ulang sekarang</button>
+        </div>
       </form>
     </section>
 
@@ -405,21 +409,125 @@
   // {status:'duplikat', id, jamDatang}), atau null kalau gagal terkirim.
   function kirimKeSpreadsheet(payload) {
     if (!SCRIPT_URL || SCRIPT_URL.includes('TEMPEL_URL')) return Promise.resolve(null);
+    // Batas waktu 25 detik supaya tombol tidak "menggantung" selamanya di jaringan lambat
+    const ctrl = (typeof AbortController !== 'undefined') ? new AbortController() : null;
+    const timer = ctrl ? setTimeout(() => ctrl.abort(), 25000) : null;
     return fetch(SCRIPT_URL, {
       method: 'POST',
       headers: { 'Content-Type': 'text/plain;charset=utf-8' },
-      body: JSON.stringify(payload)
+      body: JSON.stringify(payload),
+      signal: ctrl ? ctrl.signal : undefined
     })
       .then(res => res.json())
       .then(hasil => {
+        if (timer) clearTimeout(timer);
         tandaiSinkron(true);
         return hasil;
       })
       .catch(err => {
+        if (timer) clearTimeout(timer);
         console.error('Gagal sinkron ke spreadsheet:', err);
         tandaiSinkron(false);
         return null;
       });
+  }
+
+  // ---------- Antrean kirim ulang (anti data hilang di iPhone) ----------
+  // Kalau pengiriman ke spreadsheet gagal (mis. Safari iPhone menghentikan
+  // koneksi saat halaman ditutup / HP dikunci / sinyal putus), absen DISIMPAN
+  // di HP ini dan dikirim ulang otomatis sampai berhasil. Data lokal yang belum
+  // terkirim juga tidak akan lagi tertimpa oleh data server.
+  const PENDING_KEY = 'absensi_pending_v1';
+  let sedangKirimUlang = false;
+
+  function bacaPending() {
+    try {
+      const raw = localStorage.getItem(PENDING_KEY);
+      const arr = raw ? JSON.parse(raw) : [];
+      return Array.isArray(arr) ? arr : [];
+    } catch (e) {
+      return [];
+    }
+  }
+
+  function tulisPending(arr) {
+    try {
+      localStorage.setItem(PENDING_KEY, JSON.stringify(arr));
+    } catch (e) {
+      console.error('Gagal menyimpan antrean:', e);
+    }
+    tampilkanBannerPending();
+  }
+
+  function tambahPending(payload) {
+    const arr = bacaPending();
+    arr.push(payload);
+    tulisPending(arr);
+  }
+
+  function tampilkanBannerPending() {
+    const banner = document.getElementById('pendingBanner');
+    const teks = document.getElementById('pendingText');
+    if (!banner || !teks) return;
+    const n = bacaPending().length;
+    if (n > 0) {
+      teks.textContent = `Ada ${n} absen yang BELUM terkirim ke server. Jangan tutup halaman ini sampai terkirim (otomatis dicoba lagi).`;
+      banner.classList.remove('hidden');
+    } else {
+      banner.classList.add('hidden');
+    }
+  }
+
+  // Kirim ulang antrean secara berurutan. Berhenti di kegagalan pertama.
+  async function kirimUlangPending() {
+    if (sedangKirimUlang) return;
+    let antre = bacaPending();
+    if (antre.length === 0) { tampilkanBannerPending(); return; }
+    sedangKirimUlang = true;
+    try {
+      while (antre.length > 0) {
+        const hasil = await kirimKeSpreadsheet(antre[0]);
+        // null = masih gagal; status 'ok' atau 'duplikat' = server sudah punya datanya
+        if (!hasil || hasil.status === 'error') break;
+        antre = bacaPending();
+        antre.shift();
+        tulisPending(antre);
+      }
+    } finally {
+      sedangKirimUlang = false;
+      tampilkanBannerPending();
+    }
+  }
+
+  // Tempelkan absen yang belum terkirim ke data yang tampil, supaya tidak
+  // "hilang" dari layar walaupun server belum menerimanya.
+  function gabungkanPending(rows) {
+    const antre = bacaPending();
+    if (antre.length === 0) return rows;
+    const hasil = rows.map(r => ({ ...r }));
+    antre.forEach(p => {
+      if (p.action === 'datang') {
+        const ada = hasil.some(r => r.id === p.id || (r.nip === p.nip && r.tanggal === p.tanggal && !r.jamPulang));
+        if (!ada) {
+          const parts = String(p.tanggal).split('-');
+          hasil.push({
+            id: p.id,
+            tanggal: p.tanggal,
+            tanggalTampil: parts.length === 3 ? formatTanggal(new Date(+parts[0], +parts[1] - 1, +parts[2])) : p.tanggal,
+            nama: p.nama,
+            nip: String(p.nip),
+            jabatan: p.jabatan,
+            lokasi: p.lokasi,
+            jamDatang: p.jamDatang || '',
+            jamPulang: ''
+          });
+        }
+      } else if (p.action === 'pulang') {
+        const r = hasil.find(x => x.id === p.id);
+        if (r && !r.jamPulang) r.jamPulang = p.jamPulang;
+      }
+    });
+    return hasil;
   }
 
   function tandaiSinkron(berhasil) {
@@ -453,11 +561,24 @@
 
   // Ambil data terbaru dari Spreadsheet (lewat Apps Script doGet) supaya
   // data absen dari SEMUA pegawai (bukan cuma dari browser ini) ikut muncul.
-  async function muatDataDariServer(diam) {
+  // Kalau sudah ada proses muat yang berjalan, TUNGGU hasilnya (jangan langsung
+  // lanjut memakai cache lama), supaya pengecekan Absen Pulang selalu memakai
+  // data server yang terbaru.
+  let muatPromise = null;
+  function muatDataDariServer(diam) {
+    if (muatPromise) return muatPromise;
+    muatPromise = muatDataDariServerAsli(diam).finally(() => { muatPromise = null; });
+    return muatPromise;
+  }
+
+  async function muatDataDariServerAsli(diam) {
     if (sedangMemuat) return;
     sedangMemuat = true;
     try {
-      const res = await fetch(SCRIPT_URL, { method: 'GET', cache: 'no-store' });
+      // Kirim dulu absen yang tertunda (kalau ada), baru tarik data terbaru.
+      await kirimUlangPending();
+      // Parameter acak mencegah Safari iPhone memakai hasil lama dari cache.
+      const res = await fetch(SCRIPT_URL + '?_=' + Date.now(), { method: 'GET', cache: 'no-store' });
       if (!res.ok) throw new Error('Respons server tidak OK');
       const rows = await res.json();
       const mapped = rows.map(r => {
@@ -480,7 +601,7 @@
           jamPulang: r.jamPulang || ''
         };
       });
-      simpanCacheLokal(mapped);
+      simpanCacheLokal(gabungkanPending(mapped));
       renderTabel();
       if (!diam) tandaiSinkron(true);
     } catch (err) {
@@ -524,15 +645,22 @@
     return div.innerHTML;
   }
 
+  let msgTimer = null;
   function showMsg(text, type) {
     const el = document.getElementById('formMsg');
     el.textContent = text;
-    el.className = 'sm:col-span-2 text-sm rounded-md px-3 py-2 ' +
-      (type === 'error'
-        ? 'bg-red-50 text-red-700 border border-red-200'
-        : 'bg-green-50 text-green-700 border border-green-200');
+    const warna = {
+      error: 'bg-red-50 text-red-700 border border-red-200',
+      warn: 'bg-amber-50 text-amber-800 border border-amber-300',
+      info: 'bg-blue-50 text-blue-700 border border-blue-200'
+    }[type] || 'bg-green-50 text-green-700 border border-green-200';
+    el.className = 'sm:col-span-2 text-sm rounded-md px-3 py-2 ' + warna;
     el.classList.remove('hidden');
-    setTimeout(() => el.classList.add('hidden'), 4000);
+    if (msgTimer) clearTimeout(msgTimer);
+    // 'info' (sedang mengirim) tetap tampil sampai diganti pesan hasil; 'warn' tampil lebih lama
+    if (type !== 'info') {
+      msgTimer = setTimeout(() => el.classList.add('hidden'), type === 'warn' ? 15000 : 4000);
+    }
   }
 
   // ---------- Jam berjalan ----------
@@ -597,12 +725,7 @@
       jamPulang: ''
     };
 
-    // Tampilkan dulu di tabel lokal (optimistic), lalu kirim ke spreadsheet
-    // admin dan muat ulang supaya sinkron dengan data pegawai lain.
-    simpanCacheLokal([...data, record]);
-    renderTabel();
-    showMsg(`Absen Datang berhasil dicatat untuk ${dataForm.nama} pukul ${record.jamDatang}.`, 'success');
-    kirimKeSpreadsheet({
+    const payload = {
       action: 'datang',
       id: record.id,
       tanggal: record.tanggal,
@@ -611,16 +734,34 @@
       jabatan: record.jabatan,
       lokasi: record.lokasi,
       jamDatang: record.jamDatang
-    }).then(hasil => {
-      if (!hasil) return; // gagal kirim, biarkan tetap tampil optimistic, coba lagi nanti via refresh
-      if (hasil.status === 'duplikat') {
-        // Server (spreadsheet) sudah punya catatan Absen Datang untuk NIP ini
-        // hari ini -> buang entri duplikat yang barusan ditambahkan di layar
-        // ini, lalu muat ulang data asli dari server supaya tidak dobel.
-        showMsg(`Anda sudah tercatat Absen Datang hari ini pukul ${hasil.jamDatang}. Data disamakan dengan yang tercatat di server.`, 'error');
-      }
-      muatDataDariServer(true);
-    });
+    };
+
+    // Kirim ke spreadsheet dan TUNGGU konfirmasi server sebelum bilang "berhasil".
+    // (Dulu pesan sukses muncul duluan; kalau pegawai langsung menutup halaman di
+    // iPhone, kiriman terputus dan absen pagi hilang tanpa ada yang tahu.)
+    btn.disabled = true;
+    showMsg('Mengirim Absen Datang ke server... mohon JANGAN tutup halaman ini.', 'info');
+    const hasil = await kirimKeSpreadsheet(payload);
+    btn.disabled = false;
+
+    if (!hasil || hasil.status === 'error') {
+      // Gagal terkirim: simpan di antrean HP ini + tampilkan di layar, kirim ulang otomatis.
+      tambahPending(payload);
+      simpanCacheLokal([...data, record]);
+      renderTabel();
+      showMsg('Absen Datang tersimpan di HP ini tapi BELUM terkirim ke server. Biarkan halaman ini terbuka (atau buka lagi saat internet bagus), nanti dikirim otomatis.', 'warn');
+      return;
+    }
+
+    if (hasil.status === 'duplikat') {
+      // Server sudah punya catatan Absen Datang untuk NIP ini hari ini.
+      showMsg(`Anda sudah tercatat Absen Datang hari ini pukul ${hasil.jamDatang}. Data disamakan dengan yang tercatat di server.`, 'error');
+    } else {
+      simpanCacheLokal([...data, record]);
+      renderTabel();
+      showMsg(`Absen Datang berhasil dicatat untuk ${dataForm.nama} pukul ${record.jamDatang}.`, 'success');
+    }
+    muatDataDariServer(true);
   });
 
   // ---------- Absen Pulang ----------
@@ -661,18 +802,31 @@
       lokasi: dataForm.lokasi
     } : d);
 
-    simpanCacheLokal(updated);
-    renderTabel();
-    showMsg(`Absen Pulang berhasil dicatat untuk ${dataForm.nama} pukul ${updated[idx].jamPulang}.`, 'success');
-    kirimKeSpreadsheet({
+    const payload = {
       action: 'pulang',
       id: updated[idx].id,
       nip: updated[idx].nip,
       tanggal: updated[idx].tanggal,
       jamPulang: updated[idx].jamPulang
-    }).then(hasil => {
-      if (hasil) muatDataDariServer(true);
-    });
+    };
+
+    // Tunggu konfirmasi server dulu (lihat catatan di Absen Datang).
+    btn.disabled = true;
+    showMsg('Mengirim Absen Pulang ke server... mohon JANGAN tutup halaman ini.', 'info');
+    const hasil = await kirimKeSpreadsheet(payload);
+    btn.disabled = false;
+
+    simpanCacheLokal(updated);
+    renderTabel();
+
+    if (!hasil || hasil.status === 'error') {
+      tambahPending(payload);
+      showMsg('Absen Pulang tersimpan di HP ini tapi BELUM terkirim ke server. Biarkan halaman ini terbuka (atau buka lagi saat internet bagus), nanti dikirim otomatis.', 'warn');
+      return;
+    }
+
+    showMsg(`Absen Pulang berhasil dicatat untuk ${dataForm.nama} pukul ${updated[idx].jamPulang}.`, 'success');
+    muatDataDariServer(true);
   });
 
   // ---------- Render Tabel ----------
@@ -926,12 +1080,27 @@
   } catch (e) {
     cachedData = [];
   }
+  tampilkanBannerPending();
   renderTabel();
   muatDataDariServer(true);
 
   // Muat ulang otomatis tiap 30 detik supaya admin melihat absen terbaru
   // dari pegawai lain tanpa perlu refresh halaman manual.
   setInterval(() => muatDataDariServer(true), 30000);
+
+  // iPhone sering "membekukan" halaman di latar belakang lalu menampilkannya lagi
+  // tanpa memuat ulang. Saat halaman kembali terlihat / online lagi, kirim ulang
+  // antrean dan tarik data terbaru dari server.
+  document.addEventListener('visibilitychange', function () {
+    if (document.visibilityState === 'visible') muatDataDariServer(true);
+  });
+  window.addEventListener('pageshow', function () { muatDataDariServer(true); });
+  window.addEventListener('online', function () { muatDataDariServer(true); });
+
+  const btnKirimUlangEl = document.getElementById('btnKirimUlang');
+  if (btnKirimUlangEl) {
+    btnKirimUlangEl.addEventListener('click', function () { muatDataDariServer(false); });
+  }
 
 })();
 </script>
